@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "fastapi>=0.136.0",
+    "google-genai>=3.6.1",
     "inngest>=0.5.18",
     "llama-index-core>=0.14.21",
     "llama-index-readers-file>=0.6.0",

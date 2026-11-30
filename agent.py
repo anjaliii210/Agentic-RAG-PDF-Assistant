@@ -4,143 +4,107 @@ from data_loader import embed_texts
 from vector_db import QdrantStorage
 from inngest.experimental import ai
 
+MAX_ITERS = 3
+
 
 class RAGAgent:
 
     def __init__(self, ctx):
-
         self.ctx = ctx
         self.store = QdrantStorage()
 
         self.adapter = ai.openai.Adapter(
-            auth_key=os.getenv("MISTRAL_API_KEY"),
-            model="mistral-small-latest",
-            base_url="https://api.mistral.ai/v1",
+        auth_key=os.getenv("GROQ_API_KEY"),
+        model="openai/gpt-oss-20b",
+        base_url="https://api.groq.com/openai/v1"
         )
+
+    async def _infer(self, step_id, system, user, temperature=0):
+        res = await self.ctx.step.ai.infer(
+            step_id,
+            adapter=self.adapter,
+            body={
+                "temperature": temperature,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            },
+        )
+        return res["choices"][0]["message"]["content"].strip()
 
     ################################################
 
     async def planner(self, question):
-
-        res = await self.ctx.step.ai.infer(
-            "planner",
-            adapter=self.adapter,
-            body={
-                "temperature":0,
-                "messages":[
-                    {
-                        "role":"system",
-                        "content":"Return only SEARCH or ANSWER."
-                    },
-                    {
-                        "role":"user",
-                        "content":question
-                    }
-                ]
-            }
+        out = await self._infer(
+            "planner", "Return only SEARCH or ANSWER.", question
         )
-
-        return res["choices"][0]["message"]["content"].strip()
-
-    ################################################
-
-    def retrieve(self, query):
-
-        vec = embed_texts([query])[0]
-
-        return self.store.search(vec)
+        return out.upper()
 
     ################################################
 
-    async def evaluate(self, question, contexts):
+    def _retrieve_sync(self, query):
+        # plain function so step.run can memoize it
+        vec = embed_texts(
+            [query],
+            task_type="RETRIEVAL_QUERY"
+        )[0]
+        result = self.store.search(vec)
+        # force JSON-serializable output (step results are persisted)
+        return {
+            "contexts": [str(c) for c in result["contexts"]],
+            "sources": [str(s) for s in result["sources"]],
+        }
 
+    async def retrieve(self, query, i):
+        return await self.ctx.step.run(f"retrieve-{i}", self._retrieve_sync, query)
+
+    ################################################
+
+    async def evaluate(self, question, contexts, i):
         context = "\n".join(contexts)
-
-        res = await self.ctx.step.ai.infer(
-            "evaluate",
-            adapter=self.adapter,
-            body={
-                "temperature":0,
-                "messages":[
-                    {
-                        "role":"system",
-                        "content":"Reply ONLY YES or NO. Is the context sufficient?"
-                    },
-                    {
-                        "role":"user",
-                        "content":f"""
-Question:
-
-{question}
-
-Context:
-
-{context}
-"""
-                    }
-                ]
-            }
+        out = await self._infer(
+            f"evaluate-{i}",
+            "Reply ONLY YES or NO. Is the context sufficient?",
+            f"Question:\n\n{question}\n\nContext:\n\n{context}\n",
         )
-
-        return res["choices"][0]["message"]["content"].strip()
+        return out.upper().startswith("YES")
 
     ################################################
 
-    async def rewrite(self, question):
-
-        res = await self.ctx.step.ai.infer(
-            "rewrite-query",
-            adapter=self.adapter,
-            body={
-                "temperature":0,
-                "messages":[
-                    {
-                        "role":"system",
-                        "content":"Rewrite for semantic retrieval only."
-                    },
-                    {
-                        "role":"user",
-                        "content":question
-                    }
-                ]
-            }
+    async def rewrite(self, question, tried_queries, i):
+        history = "\n".join(f"- {q}" for q in tried_queries)
+        return await self._infer(
+            f"rewrite-query-{i}",
+            "Rewrite the question for semantic retrieval only. "
+            "Previous queries did not retrieve sufficient context. "
+            "Produce a query meaningfully different from all of them "
+            "(different keywords, synonyms, or sub-aspect). "
+            "Return only the query.",
+            f"Original question:\n{question}\n\nPrevious queries:\n{history}",
         )
 
-        return res["choices"][0]["message"]["content"].strip()
-
     ################################################
+
+    async def direct_answer(self, question):
+        return await self._infer(
+            "direct-answer",
+            "Answer the question concisely. This question needs no document "
+            "lookup. If it seems to depend on a specific document you "
+            "cannot see, say so instead of guessing.",
+            question,
+            temperature=0.2,
+        )
 
     async def answer(self, question, contexts):
-
         context = "\n\n".join(contexts)
-
-        res = await self.ctx.step.ai.infer(
+        return await self._infer(
             "generate-answer",
-            adapter=self.adapter,
-            body={
-                "temperature":0.2,
-                "messages":[
-                    {
-                        "role":"system",
-                        "content":"Answer ONLY using supplied context."
-                    },
-                    {
-                        "role":"user",
-                        "content":f"""
-Context:
-
-{context}
-
-Question:
-
-{question}
-"""
-                    }
-                ]
-            }
+            "Answer ONLY using supplied context. "
+            "If the context is insufficient, say so.",
+            f"Context:\n\n{context}\n\nQuestion:\n\n{question}\n",
+            temperature=0.2,
         )
-
-        return res["choices"][0]["message"]["content"].strip()
 
     ################################################
 
@@ -148,34 +112,43 @@ Question:
 
         decision = await self.planner(question)
 
-        if decision == "ANSWER":
-
+        if decision.startswith("ANSWER"):
             return {
-                "answer":"No retrieval required.",
-                "sources":[],
-                "contexts":[]
+                "answer": await self.direct_answer(question),
+                "sources": [],
+                "contexts": [],
+                "queries": [],
+                "iterations": 0,
+                "sufficient": None,
             }
 
-        retrieved = self.retrieve(question)
+        queries = [question]
+        contexts, sources = [], []
+        sufficient = False
 
-        sufficient = await self.evaluate(
-            question,
-            retrieved["contexts"]
-        )
+        for i in range(MAX_ITERS):
+            retrieved = await self.retrieve(queries[-1], i)
 
-        if sufficient == "NO":
+            for c in retrieved["contexts"]:
+                if c not in contexts:
+                    contexts.append(c)
+            for s in retrieved["sources"]:
+                if s not in sources:
+                    sources.append(s)
 
-            better_query = await self.rewrite(question)
+            sufficient = await self.evaluate(question, contexts, i)
+            if sufficient or i == MAX_ITERS - 1:
+                break
 
-            retrieved = self.retrieve(better_query)
+            queries.append(await self.rewrite(question, queries, i))
 
-        answer = await self.answer(
-            question,
-            retrieved["contexts"]
-        )
+        answer = await self.answer(question, contexts)
 
         return {
-            "answer":answer,
-            "sources":retrieved["sources"],
-            "contexts":retrieved["contexts"]
+            "answer": answer,
+            "sources": sources,
+            "contexts": contexts,
+            "queries": queries,
+            "iterations": len(queries),
+            "sufficient": sufficient,
         }

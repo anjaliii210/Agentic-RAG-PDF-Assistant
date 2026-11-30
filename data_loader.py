@@ -1,4 +1,6 @@
 import os
+from google import genai
+from google.genai import types
 from openai import OpenAI
 from llama_index.readers.file import PDFReader
 from llama_index.core.node_parser import SentenceSplitter
@@ -6,13 +8,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-client = OpenAI(
-    api_key=os.getenv("MISTRAL_API_KEY"),
-    base_url="https://api.mistral.ai/v1"
+#client = OpenAI(
+#    api_key=os.getenv("GEMINI_API_KEY"),
+#    base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+#)
+
+embedding_client = genai.Client(
+    api_key=os.getenv("GEMINI_API_KEY")
 )
 
-EMBED_MODEL = "mistral-embed"
-EMBED_DIM = 1024
+EMBED_MODEL = "gemini-embedding-001"
+EMBED_DIM = 3072
 BATCH_SIZE = 50
 
 splitter = SentenceSplitter(chunk_size=800, chunk_overlap=150)
@@ -35,7 +41,12 @@ def load_and_chunk_pdf(path: str):
     return chunks
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+
+def embed_texts(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT"
+) -> list[list[float]]:
+
     if not texts:
         raise ValueError("No texts provided for embedding")
 
@@ -44,20 +55,25 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     for i in range(0, len(texts), BATCH_SIZE):
         batch = texts[i:i + BATCH_SIZE]
 
-        response = client.embeddings.create(
+        response = embedding_client.models.embed_content(
             model=EMBED_MODEL,
-            input=batch,
+            contents=batch,
+            config=types.EmbedContentConfig(
+                task_type=task_type,
+                output_dimensionality=EMBED_DIM
+            )
         )
 
-        if not response.data:
+        if not response.embeddings:
             raise ValueError("Embedding API returned empty response")
 
-        batch_embeddings = [item.embedding for item in response.data]
+        batch_embeddings = [item.values for item in response.embeddings]
 
-        # validation
         for emb in batch_embeddings:
             if len(emb) != EMBED_DIM:
-                raise ValueError(f"Embedding dimension mismatch: got {len(emb)}, expected {EMBED_DIM}")
+                raise ValueError(
+                    f"Dimension mismatch: got {len(emb)}, expected {EMBED_DIM}"
+                )
 
         all_embeddings.extend(batch_embeddings)
 

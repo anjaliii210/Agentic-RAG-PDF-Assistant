@@ -19,4 +19,7 @@ class RAQQueryResult(pydantic.BaseModel):
     answer: str
     sources: list[str]
     num_contexts: int
+    queries: list[str] = []
+    iterations: int = 0
+    sufficient: bool | None = None
 

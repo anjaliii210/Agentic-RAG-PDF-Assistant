@@ -1,3 +1,4 @@
+from dotenv import load_dotenv
 import logging
 import datetime
 import uuid
@@ -118,6 +119,9 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
         answer=result["answer"],
         sources=result["sources"],
         num_contexts=len(result["contexts"]),
+        queries=result["queries"],
+        iterations=result["iterations"],
+        sufficient=result["sufficient"],
     ).model_dump()
 
 # FastAPI
