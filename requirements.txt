@@ -1,0 +1,13 @@
+streamlit
+qdrant-client
+google-genai
+openai
+llama-index-core
+llama-index-readers-file
+pypdf
+python-dotenv
+pydantic
+requests
+inngest
+fastapi
+uvicorn[standard]
