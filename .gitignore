@@ -18,3 +18,5 @@ qdrant_storage/
 # Editor
 .vscode/
 .env
+uploads/
+.env
