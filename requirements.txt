@@ -8,6 +8,3 @@ pypdf
 python-dotenv
 pydantic
 requests
-inngest
-fastapi
-uvicorn[standard]

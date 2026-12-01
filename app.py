@@ -7,6 +7,21 @@ import inngest
 import requests
 import streamlit as st
 from dotenv import load_dotenv
+from direct import ingest
+from vector_db import get_client
+
+SAMPLE = Path("sample/sample.pdf")
+
+@st.cache_resource
+def bootstrap():
+    client = get_client()
+    exists = client.collection_exists("docs")
+    count = client.count("docs").count if exists else 0
+    if count == 0 and SAMPLE.exists():
+        ingest(str(SAMPLE.resolve()), SAMPLE.name)
+    return True
+
+bootstrap()
 
 load_dotenv()
 st.set_page_config(page_title="Agentic RAG", layout="wide")
@@ -65,6 +80,10 @@ with st.sidebar:
     st.header("Documents")
     uploaded = st.file_uploader("Add a PDF", type=["pdf"])
 
+    if uploaded is not None and uploaded.size > 5_000_000:
+        st.error("Demo limit: 5 MB per PDF.")
+        uploaded = None
+
     if uploaded is not None:
         key = f"{uploaded.name}:{uploaded.size}"
         if st.session_state.get("ingest_key") != key:
@@ -92,7 +111,18 @@ with st.sidebar:
 
     st.divider()
     st.header("Search settings")
-    docs = sorted(p.name for p in Path("uploads").glob("*.pdf"))
+    def list_sources():
+        client = get_client()
+        if not client.collection_exists("docs"):
+            return []
+        seen, offset = set(), None
+        while True:
+            pts, offset = client.scroll("docs", limit=256, offset=offset, with_payload=["source"])
+            seen.update(p.payload["source"] for p in pts if p.payload)
+            if offset is None:
+                break
+        return sorted(seen)
+    docs = list_sources()
     choice = st.selectbox("Search in", ["All documents"] + docs)
     source = None if choice == "All documents" else choice
     top_k = top_k = st.number_input("Chunks per retrieval", min_value=1, max_value=20, value=5, step=1)
