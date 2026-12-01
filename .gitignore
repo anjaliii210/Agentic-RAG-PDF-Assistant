@@ -20,3 +20,4 @@ qdrant_storage/
 .env
 uploads/
 .env
+qdrant_data/
