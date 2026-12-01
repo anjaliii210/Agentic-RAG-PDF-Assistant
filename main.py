@@ -38,11 +38,11 @@ inngest_client = inngest.Inngest(
         limit=2,
         period=datetime.timedelta(minutes=1),
     ),
-    rate_limit=inngest.RateLimit(
-        limit=1,
-        period=datetime.timedelta(hours=4),
-        key="event.data.source_id",
-    ),
+    # rate_limit=inngest.RateLimit(
+    #     limit=1,
+    #     period=datetime.timedelta(hours=4),
+    #     key="event.data.source_id",
+    # ),
 )
 async def rag_ingest_pdf(ctx: inngest.Context):
 
@@ -77,11 +77,9 @@ async def rag_ingest_pdf(ctx: inngest.Context):
             for i in range(len(chunks))
         ]
 
-        QdrantStorage().upsert(
-            ids,
-            vectors,
-            payloads,
-        )
+        store = QdrantStorage()
+        store.delete_source(source_id)
+        store.upsert(ids, vectors, payloads)
 
         return RAGUpsertResult(
             ingested=len(chunks)
@@ -111,7 +109,9 @@ async def rag_query_pdf_ai(ctx: inngest.Context):
 
     question = ctx.event.data["question"]
 
-    agent = RAGAgent(ctx)
+    agent = RAGAgent(ctx,
+                 top_k=int(ctx.event.data.get("top_k", 5)),
+                 source=ctx.event.data.get("source"))
 
     result = await agent.run(question)
 
