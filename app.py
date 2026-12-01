@@ -1,16 +1,17 @@
 import asyncio
-import os
-import time
 from pathlib import Path
 
-import inngest
-import requests
 import streamlit as st
 from dotenv import load_dotenv
-from direct import ingest
+
+load_dotenv()
+st.set_page_config(page_title="Agentic RAG", layout="wide")
+
+from direct import ingest, ask
 from vector_db import get_client
 
 SAMPLE = Path("sample/sample.pdf")
+
 
 @st.cache_resource
 def bootstrap():
@@ -21,41 +22,11 @@ def bootstrap():
         ingest(str(SAMPLE.resolve()), SAMPLE.name)
     return True
 
-bootstrap()
 
-load_dotenv()
-st.set_page_config(page_title="Agentic RAG", layout="wide")
-
-
-@st.cache_resource
-def get_inngest_client() -> inngest.Inngest:
-    return inngest.Inngest(app_id="rag_app", is_production=False)
-
-
-async def send_event(name: str, data: dict) -> str:
-    result = await get_inngest_client().send(inngest.Event(name=name, data=data))
-    return result[0]
-
-
-def api_base() -> str:
-    return os.getenv("INNGEST_API_BASE", "http://127.0.0.1:8288/v1")
-
-
-def wait_for_run_output(event_id: str, timeout_s: float = 120.0) -> dict:
-    start = time.time()
-    while True:
-        resp = requests.get(f"{api_base()}/events/{event_id}/runs")
-        resp.raise_for_status()
-        runs = resp.json().get("data", [])
-        if runs:
-            status = runs[0].get("status")
-            if status in ("Completed", "Succeeded", "Success", "Finished"):
-                return runs[0].get("output") or {}
-            if status in ("Failed", "Cancelled"):
-                raise RuntimeError(f"Run {status}")
-        if time.time() - start > timeout_s:
-            raise TimeoutError("Timed out waiting for the run")
-        time.sleep(0.5)
+try:
+    bootstrap()
+except Exception as e:
+    st.warning(f"Sample document failed to load: {e}")
 
 
 def save_uploaded_pdf(file) -> Path:
@@ -63,6 +34,19 @@ def save_uploaded_pdf(file) -> Path:
     p = Path("uploads") / file.name
     p.write_bytes(file.getbuffer())
     return p
+
+
+def list_sources() -> list[str]:
+    client = get_client()
+    if not client.collection_exists("docs"):
+        return []
+    seen, offset = set(), None
+    while True:
+        pts, offset = client.scroll("docs", limit=256, offset=offset, with_payload=["source"])
+        seen.update(p.payload["source"] for p in pts if p.payload)
+        if offset is None:
+            break
+    return sorted(seen)
 
 
 def render_meta(meta: dict):
@@ -91,12 +75,8 @@ with st.sidebar:
             with st.status(f"Ingesting {uploaded.name}...", expanded=False) as status:
                 try:
                     path = save_uploaded_pdf(uploaded)
-                    eid = asyncio.run(send_event("rag/ingest_pdf", {
-                        "pdf_path": str(path.resolve()),
-                        "source_id": path.name,
-                    }))
-                    out = wait_for_run_output(eid, timeout_s=600)
-                    msg = ("ok", f"Ingested {uploaded.name} ({out.get('ingested', '?')} chunks)")
+                    n = ingest(str(path.resolve()), path.name)
+                    msg = ("ok", f"Ingested {uploaded.name} ({n} chunks)")
                     status.update(label=msg[1], state="complete")
                 except Exception as e:
                     msg = ("err", f"Ingestion failed: {e}")
@@ -111,21 +91,10 @@ with st.sidebar:
 
     st.divider()
     st.header("Search settings")
-    def list_sources():
-        client = get_client()
-        if not client.collection_exists("docs"):
-            return []
-        seen, offset = set(), None
-        while True:
-            pts, offset = client.scroll("docs", limit=256, offset=offset, with_payload=["source"])
-            seen.update(p.payload["source"] for p in pts if p.payload)
-            if offset is None:
-                break
-        return sorted(seen)
     docs = list_sources()
     choice = st.selectbox("Search in", ["All documents"] + docs)
     source = None if choice == "All documents" else choice
-    top_k = top_k = st.number_input("Chunks per retrieval", min_value=1, max_value=20, value=5, step=1)
+    top_k = st.number_input("Chunks per retrieval", min_value=1, max_value=20, value=5, step=1)
     if st.button("Clear chat"):
         st.session_state["messages"] = []
         st.rerun()
@@ -149,10 +118,7 @@ if question := st.chat_input("Ask a question about your PDFs"):
     with st.chat_message("assistant"):
         with st.spinner("Searching and reasoning..."):
             try:
-                eid = asyncio.run(send_event("rag/query_pdf_ai", {
-                    "question": question, "top_k": top_k, "source": source,
-                }))
-                out = wait_for_run_output(eid)
+                out = asyncio.run(ask(question, int(top_k), source))
                 answer = out.get("answer") or "(No answer)"
                 meta = {k: out.get(k) for k in ("sources", "queries", "iterations", "sufficient")}
             except Exception as e:
